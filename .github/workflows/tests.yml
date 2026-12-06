@@ -2,9 +2,9 @@ name: Public network-register source checks
 
 on:
   push:
-    branches: [unstable, main]
+    branches: [unstable, main, review/shared-dns-receipt-integrity-20261206]
   pull_request:
-    branches: [unstable, main]
+    branches: [unstable, main, review/shared-dns-scheduled-worker-20261117]
   workflow_dispatch:
 
 permissions:

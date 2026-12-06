@@ -20,11 +20,13 @@ RECEIPT_SCHEMA = 1
 ATTENTION_KEYS = frozenset({
     "blocked", "conflict", "uncertain", "failed", "provider_error",
     "pending_other_host", "waiting", "waiting_verification", "storage_error",
+    "prepared", "verifying",
 })
 COUNT_KEYS = frozenset({
     "candidate", "no-op", "blocked", "synchronized", "unpublished",
     "conflict", "uncertain", "failed", "provider_error", "pending_other_host",
     "waiting", "waiting_verification", "storage_error", "backoff", "idle",
+    "prepared", "verifying",
 })
 SAFE_CODES = frozenset({
     "permission", "conflict", "storage", "transient", "authentication",
@@ -139,6 +141,7 @@ def _receipt_directory(path):
     p = Path(path)
     if not p.is_absolute():
         raise WorkerBlocked("receipt-directory-invalid")
+    fd = None
     try:
         fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         st = os.fstat(fd)
@@ -147,33 +150,52 @@ def _receipt_directory(path):
                 or stat.S_IMODE(st.st_mode) != 0o700
                 or (st.st_dev, st.st_ino) != (current.st_dev, current.st_ino)):
             raise WorkerBlocked("receipt-directory-unsafe")
-        return fd
+        accepted = fd
+        fd = None  # Transfer ownership only after every directory check passes.
+        return accepted
     except OSError:
         raise WorkerBlocked("receipt-directory-unavailable") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _write_receipt(dirfd, name, value):
-    """Exclusive, fsync'd write; never rewrite an earlier result or error."""
+    """Publish complete, fsync'd bytes without replacing an earlier receipt.
+
+    A crash before link leaves only a private temporary file; a crash after
+    link can leave a complete receipt and that temporary hard link. Only a
+    successful directory fsync acknowledges durable publication to the caller.
+    """
     data = (json.dumps(value, sort_keys=True, separators=(",", ":"),
                        allow_nan=False) + "\n").encode("utf-8")
-    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+    temporary = "." + name + "." + uuid.uuid4().hex + ".tmp"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                  0o600, dir_fd=dirfd)
     try:
         with os.fdopen(fd, "wb") as file:
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
+        # Unlike replace/rename, link refuses an existing destination. Both
+        # names are relative to the already verified directory descriptor.
+        os.link(temporary, name, src_dir_fd=dirfd, dst_dir_fd=dirfd,
+                follow_symlinks=False)
     finally:
-        pass
-    os.fsync(dirfd)
+        try:
+            os.unlink(temporary, dir_fd=dirfd)
+        finally:
+            os.fsync(dirfd)
 
 
 def run_scheduled(receipt_dir, *, inspect_only=True, operation=None,
                   run_id=None, clock=None):
     """Create a durable start + terminal receipt for every completed attempt.
 
-    An interrupted process retains a .started.json without a .result.json.
-    This never cleans up ledger operations or repeats an uncertain DNS write.
+    Interruption before terminal publication retains .started.json without
+    .result.json. A published receipt is always complete, even when process
+    loss prevents the caller from acknowledging its directory fsync. This
+    never cleans up ledger operations or repeats an uncertain DNS write.
     """
     operation = operation or station_cycle
     clock = clock or _utc
