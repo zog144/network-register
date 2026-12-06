@@ -1,18 +1,23 @@
 """Mock-only acceptance for the finite shared DNS scheduler and receipts."""
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
+import textwrap
 import types
 import unittest
 from unittest.mock import patch
 import sys
 
 from zog.network_register.contracts import NetworkError
+from zog.network_register import scheduled_worker as worker_module
 from zog.network_register.scheduled_worker import (
     WorkerBlocked, _preview_scope, run_scheduled, station_cycle,
 )
+import test_engine as engine_fixtures
 
 
 class RunReceiptTests(unittest.TestCase):
@@ -109,6 +114,96 @@ class RunReceiptTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual((self.root / (id_value + ".started.json")).read_text(),
                          "older receipt")
+        self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def test_result_publication_collision_preserves_existing_bytes(self):
+        outcome = self.run_worker(lambda **_: {"status": "idle", "counts": {}})
+        name = outcome["run_id"] + ".result.json"
+        original = (self.root / name).read_bytes()
+        dirfd = worker_module._receipt_directory(self.root)
+        try:
+            with self.assertRaises(FileExistsError):
+                worker_module._write_receipt(dirfd, name, {"status": "replacement"})
+        finally:
+            os.close(dirfd)
+        self.assertEqual((self.root / name).read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+    def interrupted_child(self, phase):
+        """Exit without Python cleanup at a selected result-publication boundary."""
+        run_id = "091f599e-5f61-4591-b8d2-481d5864f0db"
+        code = textwrap.dedent("""\
+            import os
+            from pathlib import Path
+            import sys
+            from zog.network_register import scheduled_worker as worker
+
+            root, run_id, phase = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+            original_open, original_link = os.open, os.link
+
+            def interrupted_open(name, *args, **kwargs):
+                fd = original_open(name, *args, **kwargs)
+                if '.result.json' in str(name) and phase == 'after-open':
+                    os._exit(74)
+                return fd
+
+            def interrupted_link(source, destination, *args, **kwargs):
+                terminal = str(destination).endswith('.result.json')
+                if terminal and phase == 'before-link':
+                    os._exit(74)
+                original_link(source, destination, *args, **kwargs)
+                if terminal and phase == 'after-link':
+                    os._exit(74)
+
+            os.open, os.link = interrupted_open, interrupted_link
+
+            def operation(**_):
+                (root / 'operation-called').write_text('completed')
+                return {'status': 'succeeded', 'counts': {'synchronized': 1}}
+
+            worker.run_scheduled(root, inspect_only=False, operation=operation,
+                                 run_id=run_id)
+            """)
+        environment = dict(os.environ)
+        imported_root = str(Path(worker_module.__file__).resolve().parents[2])
+        environment["PYTHONPATH"] = os.pathsep.join(
+            [imported_root] + ([environment["PYTHONPATH"]] if environment.get("PYTHONPATH") else []))
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        child = subprocess.run(
+            [sys.executable, "-c", code, str(self.root), run_id, phase],
+            env=environment, capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(child.returncode, 74, child.stdout + child.stderr)
+        self.assertEqual(child.stdout + child.stderr, "")
+        self.assertEqual((self.root / "operation-called").read_text(), "completed")
+        started = self.root / (run_id + ".started.json")
+        self.assertEqual(json.loads(started.read_text())["status"], "started")
+        return run_id, started.read_bytes()
+
+    def test_process_exit_during_result_write_leaves_no_final_result(self):
+        run_id, original = self.interrupted_child("after-open")
+        self.assertFalse((self.root / (run_id + ".result.json")).exists())
+        temporary = list(self.root.glob(".*.tmp"))
+        self.assertEqual(len(temporary), 1)
+        self.assertEqual(temporary[0].stat().st_size, 0)
+        self.assertEqual(temporary[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.run_worker(
+            lambda **_: {"status": "idle", "counts": {}})["status"], "idle")
+        self.assertEqual((self.root / (run_id + ".started.json")).read_bytes(), original)
+        self.assertFalse((self.root / (run_id + ".result.json")).exists())
+
+    def test_process_exit_before_publication_keeps_complete_result_private(self):
+        run_id, _ = self.interrupted_child("before-link")
+        self.assertFalse((self.root / (run_id + ".result.json")).exists())
+        temporary = list(self.root.glob(".*.tmp"))
+        self.assertEqual(len(temporary), 1)
+        self.assertEqual(json.loads(temporary[0].read_text())["status"], "succeeded")
+
+    def test_process_exit_after_publication_leaves_complete_final_result(self):
+        run_id, _ = self.interrupted_child("after-link")
+        result = json.loads((self.root / (run_id + ".result.json")).read_text())
+        self.assertEqual(result["run_id"], run_id)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["counts"], {"synchronized": 1})
 
     def test_missing_or_symlinked_receipt_directory_rejects_before_dispatch(self):
         calls = []
@@ -120,6 +215,61 @@ class RunReceiptTests(unittest.TestCase):
         with self.assertRaises(WorkerBlocked):
             run_scheduled(alias, operation=lambda **_: calls.append(1))
         self.assertFalse(calls)
+
+    def test_rejected_receipt_directory_closes_opened_descriptor(self):
+        real_open, real_fstat = os.open, os.fstat
+        for failure in ("mode", "owner", "fstat", "stat"):
+            with self.subTest(failure=failure):
+                opened = []
+                self.root.chmod(0o755 if failure == "mode" else 0o700)
+
+                def capture_open(*args, **kwargs):
+                    fd = real_open(*args, **kwargs)
+                    opened.append(fd)
+                    return fd
+
+                def inspect_opened(fd):
+                    if failure == "fstat":
+                        raise OSError(errno.EIO, "injected descriptor read failure")
+                    details = real_fstat(fd)
+                    if failure == "owner":
+                        fields = list(details)
+                        fields[4] = os.geteuid() + 1
+                        return os.stat_result(fields)
+                    return details
+
+                try:
+                    with patch.object(worker_module.os, "open", capture_open), \
+                            patch.object(worker_module.os, "fstat", inspect_opened):
+                        if failure == "stat":
+                            with patch.object(worker_module.os, "stat", side_effect=OSError(
+                                    errno.EIO, "injected pathname read failure")):
+                                with self.assertRaises(WorkerBlocked):
+                                    worker_module._receipt_directory(self.root)
+                        else:
+                            with self.assertRaises(WorkerBlocked):
+                                worker_module._receipt_directory(self.root)
+                    self.assertEqual(len(opened), 1)
+                    with self.assertRaises(OSError) as closed:
+                        real_fstat(opened[0])
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                finally:
+                    self.root.chmod(0o700)
+                    for fd in opened:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
+    def test_accepted_receipt_directory_transfers_descriptor_to_caller(self):
+        fd = worker_module._receipt_directory(self.root)
+        try:
+            opened, selected = os.fstat(fd), self.root.stat()
+            self.assertEqual((opened.st_dev, opened.st_ino),
+                             (selected.st_dev, selected.st_ino))
+            self.assertEqual(opened.st_mode & 0o777, 0o700)
+        finally:
+            os.close(fd)
 
 
 class StationConsumerTests(unittest.TestCase):
@@ -266,6 +416,37 @@ class StationConsumerTests(unittest.TestCase):
         second = self.run_cycle()
         self.assertEqual(first, second)
         self.assertEqual(self.calls.count("primary-apply"), 2)
+
+    def test_actual_engine_pending_states_remain_attention_outcomes(self):
+        for expected in ("prepared", "verifying"):
+            with self.subTest(state=expected):
+                fixture = engine_fixtures.EngineTests()
+                fixture.setUp()
+                try:
+                    operation = fixture.prepare()
+                    if expected == "prepared":
+                        fixture.provider.read_error = NetworkError("transient")
+                    else:
+                        fixture.provider.apply_write = False
+                        fixture.provider.error = NetworkError("uncertain")
+                    pending = fixture.apply(operation)
+                    self.assertEqual(pending["state"], expected)
+                    self.result = {pending["state"]: 1}
+                    self.addl_result = {}
+                    with tempfile.TemporaryDirectory() as directory:
+                        with patch.dict(sys.modules, self.fake_modules()):
+                            receipt = run_scheduled(directory, inspect_only=False)
+                        self.assertEqual(receipt["status"], "attention")
+                        self.assertEqual(receipt["counts"], {expected: 1})
+                        saved = Path(directory) / (receipt["run_id"] + ".result.json")
+                        self.assertEqual(json.loads(saved.read_text()), receipt)
+                    # Before its persisted due time, another engine invocation
+                    # retains the operation identity and never repeats dispatch.
+                    self.assertEqual(fixture.apply(pending), pending)
+                    self.assertEqual(fixture.provider.calls,
+                                     [] if expected == "prepared" else ["create"])
+                finally:
+                    fixture.doCleanups()
 
 
 if __name__ == "__main__":
